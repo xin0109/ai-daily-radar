@@ -1,0 +1,45 @@
+name: AI Daily Radar
+
+on:
+  # 每天 UTC 00:15（即北京时间早上 08:15）自动运行，特意错开整点防排队
+  schedule:
+    - cron: '15 0 * * *'
+  # 支持随时在 GitHub 网页上点 "Run workflow" 立刻手动测试
+  workflow_dispatch:
+
+jobs:
+  send-daily-radar:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 拉取仓库代码
+        uses: actions/checkout@v4
+
+      - name: 配置 Python 环境
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 抓取一手信息并发送每日邮件简报
+        env:
+          # GitHub 自动提供，防止 GitHub API 限流（无需手动配置）
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # 必填（配置在仓库 Settings -> Secrets and variables -> Actions）
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          EMAIL_PASSWORD: ${{ secrets.EMAIL_PASSWORD }}
+          # 选填：收件邮箱（不填则默认发给 EMAIL_FROM 自己）
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          # 选填：如需自定义非主流邮箱 SMTP
+          SMTP_HOST: ${{ secrets.SMTP_HOST }}
+          SMTP_PORT: ${{ secrets.SMTP_PORT }}
+          # 选填：未来想升级成 AI 自动中文总结时再填，现在留空即可
+          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
+          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
+          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+        run: python3 radar.py
+
+      - name: 保存当日简报 HTML（方便在 Actions 页面直接下载预览）
+        uses: actions/upload-artifact@v4
+        with:
+          name: ai-daily-radar-digest
+          path: output/
+          retention-days: 7
