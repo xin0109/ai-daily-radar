@@ -475,56 +475,181 @@ def fetch_official_feeds(errors: list[str]) -> list[dict[str, Any]]:
 
 
 # ============================
-# 4. 可选：未来插上 LLM_API_KEY 自动升级 AI 总结
+# 4. AI 自动拆解“每日 3 个赚钱问题”
 # ============================
 
-def maybe_generate_llm_brief(markdown_body: str, errors: list[str]) -> str:
+def resolve_llm_config(api_key: str) -> tuple[str, list[str]]:
     """
-    默认不运行（零配置、零费用）。
-    以后如果你在 GitHub Secrets 里添加了 LLM_API_KEY（可选配 LLM_BASE_URL、LLM_MODEL），
-    会自动把今天的抓取结果提炼成中文“新能力 + 潜在变现角度”导读。
+    自动识别常见的免费/低成本大模型 Key，实现只需填 1 个 LLM_API_KEY 就能跑：
+    - Google AI Studio (Gemini 免费额度，Key 以 AIza 开头)
+    - DeepSeek (国内直连超低价，Key 以 sk- 开头，北京时间 08:15 刚好处于半价闲时)
+    - 也支持通过 LLM_BASE_URL + LLM_MODEL 手动指定任意 OpenAI 兼容接口
+    """
+    custom_base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
+    custom_model = os.getenv("LLM_MODEL", "").strip()
+
+    if custom_base:
+        models = [custom_model] if custom_model else ["deepseek-flash"]
+        return custom_base, models
+
+    if api_key.startswith("AIza"):
+        base = "https://generativelanguage.googleapis.com/v1beta/openai"
+        models = [custom_model] if custom_model else [
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+        ]
+        return base, models
+
+    # 默认走 DeepSeek（兼容大多数 sk- 开发者 Key）
+    base = "https://api.deepseek.com"
+    models = [custom_model] if custom_model else ["deepseek-flash", "deepseek-chat"]
+    return base, models
+
+
+def parse_llm_json(raw_text: str) -> dict[str, Any] | None:
+    """稳健提取大模型返回的 JSON（兼容 ```json 代码块包裹）"""
+    text = raw_text.strip()
+    fence = re.search(r"```(?:json)?\s*(\{.*\})\s*```", text, flags=re.DOTALL)
+    if fence:
+        text = fence.group(1).strip()
+    else:
+        start = text.find("{")
+        end = text.rfind("}")
+        if start != -1 and end != -1 and end > start:
+            text = text[start : end + 1]
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(obj, dict) or not isinstance(obj.get("opportunities"), list):
+        return None
+    cleaned_opps: list[dict[str, str]] = []
+    for item in obj["opportunities"][:4]:
+        if not isinstance(item, dict):
+            continue
+        cleaned_opps.append(
+            {
+                "title": str(item.get("title") or "前沿商机信号").strip(),
+                "source": str(item.get("source") or "").strip(),
+                "cheaper_faster": str(item.get("cheaper_faster") or "").strip(),
+                "painful_industry": str(item.get("painful_industry") or "").strip(),
+                "mvp_48h": str(item.get("mvp_48h") or "").strip(),
+            }
+        )
+    if not cleaned_opps:
+        return None
+    return {
+        "one_line_takeaway": str(obj.get("one_line_takeaway") or "").strip(),
+        "opportunities": cleaned_opps,
+    }
+
+
+def maybe_generate_llm_analysis(markdown_body: str, errors: list[str]) -> dict[str, Any] | None:
+    """
+    从当天抓到的全部一手动态中，精选 3 个最值得做的商机信号，
+    严格逐条回答 3 个赚钱问题：
+      1. 什么变便宜/变快了？
+      2. 哪个有钱的行业正痛苦地手动做它？
+      3. 48 小时最小交付是什么？
     """
     api_key = os.getenv("LLM_API_KEY", "").strip()
     if not api_key:
-        return ""
+        return None
 
-    base_url = os.getenv("LLM_BASE_URL", "https://api.deepseek.com/v1").rstrip("/")
-    model = os.getenv("LLM_MODEL", "deepseek-chat").strip()
+    base_url, candidate_models = resolve_llm_config(api_key)
+    endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
-    prompt = (
-        "你是一位敏锐的 AI 独立开发者和产品商机分析师。请阅读下面今天从第 0~1 层一手源抓取的英文动态，"
-        "用简洁中文提炼出最值得关注的 3~5 个信号：\n"
-        "每条按格式输出：\n"
-        "• 【信号名称】：一句话说明出现了什么新能力/趋势 + 1 个 48 小时内可试水的最小交付/变现思路。\n"
-        "只挑真正有产品/变现价值的内容，不要泛泛而谈，总字数控制在 450 字以内。\n\n"
-        + markdown_body[:8000]
+    system_prompt = (
+        "你是一位实战派 AI 独立开发者、产品经理与信息差变现顾问。"
+        "你最擅长把第 0~1 层一手英文技术动态，翻译成普通人 48 小时内能动手试水的真实赚钱机会。"
+        "要求：说人话、极度具体、拒绝假大空和泛泛而谈；必须严格基于输入的一手动态提炼，不得凭空捏造。"
+    )
+    user_prompt = (
+        "请阅读下面今天抓取的 AI 一手情报，挑选出**最具备产品化/变现潜力的 Top 3 机会**（优先选出现新能力、成本骤降、或刚冒头的实用新工具），"
+        "严格输出如下合法 JSON（不要输出 JSON 以外的任何多余文字）：\n"
+        "{\n"
+        '  "one_line_takeaway": "用一句话（30字内）概括今天最核心的变化",\n'
+        '  "opportunities": [\n'
+        "    {\n"
+        '      "title": "机会短标题（15字以内，直白抓人）",\n'
+        '      "source": "对应的一手信号来源名称（如仓库名/官方动态/HN标题）",\n'
+        '      "cheaper_faster": "【什么变便宜/变快了】对比过去多贵/多慢/做不到，现在变成几秒钟/几毛钱（50~90字）",\n'
+        '      "painful_industry": "【哪个有钱行业正痛苦手动做它】点名1~2个具体愿意付钱的行业与高频痛点场景，如跨境电商/外贸/设计/自媒体/求职/法务/本地商家（50~90字）",\n'
+        '      "mvp_48h": "【48小时最小交付】给出一个48小时能做出来的具体交付物（Chrome插件/单页工具/工作流模板/Apify脚本/先替5个客户手动跑通的服务），并写明参考定价和去哪测需求（60~100字）"\n'
+        "    }\n"
+        "  ]\n"
+        "}\n\n"
+        "以下是今日一手情报原文：\n"
+        + markdown_body[:10000]
     )
 
-    payload = json.dumps(
-        {
-            "model": model,
-            "messages": [{"role": "user", "content": prompt}],
-            "temperature": 0.4,
-        }
-    ).encode("utf-8")
+    last_error = ""
+    for model in candidate_models:
+        payload = json.dumps(
+            {
+                "model": model,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_prompt},
+                ],
+                "temperature": 0.4,
+            }
+        ).encode("utf-8")
 
-    req = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={
-            "Authorization": f"Bearer {api_key}",
-            "Content-Type": "application/json",
-            "User-Agent": USER_AGENT,
-        },
-        method="POST",
-    )
-    try:
-        with urllib.request.urlopen(req, timeout=45) as resp:
-            data = json.loads(resp.read().decode("utf-8", errors="replace"))
-        return data["choices"][0]["message"]["content"].strip()
-    except Exception as exc:  # noqa: BLE001
-        errors.append(f"可选 LLM 总结调用失败（不影响主简报发送）: {exc}")
-        return ""
+        req = urllib.request.Request(
+            endpoint,
+            data=payload,
+            headers={
+                "Authorization": f"Bearer {api_key}",
+                "Content-Type": "application/json",
+                "User-Agent": USER_AGENT,
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+            content = data["choices"][0]["message"]["content"].strip()
+            parsed = parse_llm_json(content)
+            if parsed:
+                print(f"✨ AI 三问商机拆解成功（模型: {model}，提炼 {len(parsed['opportunities'])} 条机会）")
+                return parsed
+            print(f"✨ AI 返回非结构化文本（模型: {model}），自动启用文本卡片渲染")
+            return {"raw_text": content, "one_line_takeaway": "", "opportunities": []}
+        except urllib.error.HTTPError as exc:
+            detail = exc.read().decode("utf-8", errors="replace")[:220]
+            last_error = f"模型 {model} 返回 HTTP {exc.code}: {detail}"
+            print(f"⚠️ {last_error}")
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"模型 {model} 调用失败: {exc}"
+            print(f"⚠️ {last_error}")
+
+    if last_error:
+        errors.append(f"AI 三问总结调用失败（不影响原始简报发送）: {last_error}")
+    return None
+
+
+def build_mock_analysis() -> dict[str, Any]:
+    return {
+        "one_line_takeaway": "实时视觉 API 降价 50% + 轻量化 MCP 浏览器自动化工具爆发，适合切入跨境电商与穿搭工具。",
+        "opportunities": [
+            {
+                "title": "一拍出穿搭高级感色卡工具",
+                "source": "OpenAI Realtime Vision 更新 + Show HN 穿搭配色新品",
+                "cheaper_faster": "过去手机拍照识色严重受商场灯光偏色影响，且调用多模态视觉接口贵又慢；现在实时视觉 API 延迟更低、成本腰斩 50%，几分钱就能结合光线校正和时尚审美给出穿搭方案。",
+                "painful_industry": "全球穿搭纠结人群、不擅长配色的海外直男群体，以及小红书/TikTok 服装买手与独立女装店老板，每天都要花大量时间配图和回答顾客“这件衣服配啥裤子”。",
+                "mvp_48h": "48 小时做一个极简 Web 单页工具或 iOS 原型：拍一件单品→自动出 4 套不同风格色卡与上下装比例图；先去 Reddit (r/malefashionadvice) 和小红书发对比贴免费测需求，验证后上 $2.99 买断或订阅。",
+            },
+            {
+                "title": "跨境独立站竞品巡检自动化",
+                "source": "GitHub 新黑马 example/mcp-browser-pilot",
+                "cheaper_faster": "以前监控竞品独立站改价、上新和缺货，要么靠人工每天挨个点网页，要么花几千块找人写容易失效的爬虫；现在轻量 MCP 浏览器操控开源出来，几分钟就能搭出稳定巡检流。",
+                "painful_industry": "Shopify / 亚马逊中小跨境卖家、外贸选品团队，每天要盯几十个对手 SKU 的价格和爆款评论变化，人工盯极耗精力且经常漏掉调价时机。",
+                "mvp_48h": "48 小时内打包成“竞品每日价格异动早报”工作流模板或代做服务，先去跨境卖家群/Reddit 找 5 个卖家按 $29/月 替他们每天自动跑并推送表格，收完第一笔钱再做成插件。",
+            },
+        ],
+    }
 
 
 # ============================
@@ -615,11 +740,29 @@ def build_mock_dataset() -> dict[str, Any]:
 # 6. 渲染 Markdown 与高颜值 HTML 邮件
 # ============================
 
-def render_markdown(date_str: str, data: dict[str, Any], llm_brief: str, errors: list[str]) -> str:
+def render_markdown(
+    date_str: str,
+    data: dict[str, Any],
+    analysis: dict[str, Any] | None,
+    errors: list[str],
+) -> str:
     lines: list[str] = [f"# 📡 AI 一手商机雷达 · {date_str}", ""]
 
-    if llm_brief:
-        lines += ["## ✨ 今日 AI 商机导读", "", llm_brief, ""]
+    if analysis:
+        lines += ["## 💡 今日 AI 商机三问自动拆解", ""]
+        if analysis.get("one_line_takeaway"):
+            lines += [f"> **今日核心结论**：{analysis['one_line_takeaway']}", ""]
+        if analysis.get("opportunities"):
+            for idx, opp in enumerate(analysis["opportunities"], start=1):
+                lines.append(f"### Top {idx} · {opp['title']}")
+                if opp.get("source"):
+                    lines.append(f"- **一手信号来源**：{opp['source']}")
+                lines.append(f"- **1. 什么变便宜/变快了？** {opp['cheaper_faster']}")
+                lines.append(f"- **2. 哪个有钱行业正痛苦手动做它？** {opp['painful_industry']}")
+                lines.append(f"- **3. 48 小时最小交付是什么？** {opp['mvp_48h']}")
+                lines.append("")
+        elif analysis.get("raw_text"):
+            lines += [analysis["raw_text"], ""]
 
     lines += ["## 🏛️ 1. 顶级大厂与开发平台一手动态（近 72h）", ""]
     if data["official"]:
@@ -679,7 +822,12 @@ def render_markdown(date_str: str, data: dict[str, Any], llm_brief: str, errors:
     return "\n".join(lines)
 
 
-def render_html(date_str: str, data: dict[str, Any], llm_brief: str, errors: list[str]) -> str:
+def render_html(
+    date_str: str,
+    data: dict[str, Any],
+    analysis: dict[str, Any] | None,
+    errors: list[str],
+) -> str:
     esc = html.escape
 
     def section_card(icon: str, title: str, subtitle: str, body_html: str) -> str:
@@ -691,14 +839,55 @@ def render_html(date_str: str, data: dict[str, Any], llm_brief: str, errors: lis
         </div>
         """
 
-    # 可选 AI 导读卡片
+    # AI 每日三问商机拆解卡片（置顶核心板块）
     llm_block = ""
-    if llm_brief:
-        brief_html = "<br>".join(esc(line) for line in llm_brief.splitlines())
+    if analysis:
+        takeaway_html = (
+            f'<div style="background:#dbeafe;color:#1e3a8a;font-size:13px;font-weight:600;padding:10px 12px;border-radius:8px;margin-bottom:14px;line-height:1.6;">🎯 今日一句话结论：{esc(analysis["one_line_takeaway"])}</div>'
+            if analysis.get("one_line_takeaway")
+            else ""
+        )
+        if analysis.get("opportunities"):
+            opp_cards = []
+            for idx, opp in enumerate(analysis["opportunities"], start=1):
+                src_html = (
+                    f'<div style="font-size:12px;color:#64748b;margin-bottom:10px;">📌 信号来源：{esc(opp["source"])}</div>'
+                    if opp.get("source")
+                    else ""
+                )
+                opp_cards.append(
+                    f"""
+                    <div style="background:#ffffff;border:1px solid #bfdbfe;border-radius:10px;padding:15px 16px;margin-bottom:12px;">
+                      <div style="font-size:15px;font-weight:800;color:#0f172a;margin-bottom:4px;">
+                        <span style="display:inline-block;background:#1d4ed8;color:#ffffff;font-size:11px;padding:2px 8px;border-radius:999px;margin-right:6px;vertical-align:middle;">TOP {idx}</span>
+                        {esc(opp['title'])}
+                      </div>
+                      {src_html}
+                      <div style="font-size:13px;line-height:1.65;color:#1f2937;margin-bottom:8px;">
+                        <span style="display:inline-block;background:#dcfce7;color:#166534;font-weight:700;font-size:12px;padding:1px 7px;border-radius:6px;margin-right:6px;">1. 什么变便宜/变快了</span>
+                        {esc(opp['cheaper_faster'])}
+                      </div>
+                      <div style="font-size:13px;line-height:1.65;color:#1f2937;margin-bottom:8px;">
+                        <span style="display:inline-block;background:#ffedd5;color:#9a3412;font-weight:700;font-size:12px;padding:1px 7px;border-radius:6px;margin-right:6px;">2. 哪个有钱行业正痛苦手动做</span>
+                        {esc(opp['painful_industry'])}
+                      </div>
+                      <div style="font-size:13px;line-height:1.65;color:#1f2937;">
+                        <span style="display:inline-block;background:#e0e7ff;color:#3730a3;font-weight:700;font-size:12px;padding:1px 7px;border-radius:6px;margin-right:6px;">3. 48小时最小交付</span>
+                        {esc(opp['mvp_48h'])}
+                      </div>
+                    </div>
+                    """
+                )
+            inner_html = takeaway_html + "".join(opp_cards)
+        else:
+            raw_html = "<br>".join(esc(line) for line in str(analysis.get("raw_text", "")).splitlines())
+            inner_html = takeaway_html + f'<div style="font-size:14px;line-height:1.7;color:#1e3a8a;">{raw_html}</div>'
+
         llm_block = f"""
-        <div style="background:#eff6ff;border:1px solid #bfdbfe;border-radius:12px;padding:18px 20px;margin-bottom:16px;">
-          <div style="font-size:16px;font-weight:700;color:#1d4ed8;margin-bottom:8px;">✨ 今日 AI 商机提炼</div>
-          <div style="font-size:14px;line-height:1.7;color:#1e3a8a;">{brief_html}</div>
+        <div style="background:#eff6ff;border:1px solid #93c5fd;border-radius:14px;padding:20px 20px 10px;margin-bottom:16px;">
+          <div style="font-size:17px;font-weight:800;color:#1d4ed8;margin-bottom:4px;">💡 今日 AI 赚钱三问自动拆解</div>
+          <div style="font-size:12px;color:#3b82f6;margin-bottom:12px;">已基于下方全部一手情报，为你筛选最值得试水的 Top 3 信息差机会</div>
+          {inner_html}
         </div>
         """
 
@@ -821,6 +1010,26 @@ def render_html(date_str: str, data: dict[str, Any], llm_brief: str, errors: lis
         </div>
         """
 
+    # 底部提示（已启用 AI 拆解时简化为提示，未启用时展示自检清单）
+    footer_guide_html = (
+        """
+    <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;padding:14px 18px;margin-top:16px;font-size:12px;color:#475569;line-height:1.6;">
+      ✅ <strong>今日 3 个赚钱问题已由 AI 自动拆解置顶。</strong>看到心动的机会，直接点击上方对应的一手源链接验证真实代码与讨论区。
+    </div>
+        """
+        if analysis
+        else """
+    <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;padding:16px 20px;margin-top:16px;">
+      <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:8px;">💡 每天扫完简报，只问这 3 个赚钱问题（在 GitHub Secrets 配上 LLM_API_KEY 即可让 AI 自动替你答）：</div>
+      <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.75;color:#334155;">
+        <li><strong>什么变便宜/变快了？</strong> 哪件事原本很贵或做不到，今天突然变成 10 秒钟、几毛钱？</li>
+        <li><strong>哪个有钱的行业正痛苦地手动做它？</strong> 跨境电商、外贸、设计、自媒体、求职、法务、本地商家？</li>
+        <li><strong>48 小时最小交付是什么？</strong> 一个 Chrome 插件、单页工具、工作流模板，还是先替 5 个客户手动跑通？</li>
+      </ol>
+    </div>
+        """
+    )
+
     return f"""<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -844,15 +1053,7 @@ def render_html(date_str: str, data: dict[str, Any], llm_brief: str, errors: lis
     {section_card("⚡", "Hacker News 极客第一现场", "看全球独立开发者正在 Show 什么新品、工程师正在热议什么痛点（48h）", hn_html)}
     {section_card("🧬", "Hugging Face 热门开源模型 & 论文", "视觉 / 语音 / 视频 / Agent 开源新能力的最早落地窗口", hf_html)}
 
-    <!-- 每日挖需 3 连问 -->
-    <div style="background:#f8fafc;border:1px dashed #cbd5e1;border-radius:12px;padding:16px 20px;margin-top:16px;">
-      <div style="font-size:14px;font-weight:700;color:#0f172a;margin-bottom:8px;">💡 每天扫完简报，只问这 3 个赚钱问题：</div>
-      <ol style="margin:0;padding-left:18px;font-size:13px;line-height:1.75;color:#334155;">
-        <li><strong>什么变便宜/变快了？</strong> 哪件事原本很贵或做不到，今天突然变成 10 秒钟、几毛钱？</li>
-        <li><strong>哪个有钱的行业正痛苦地手动做它？</strong> 跨境电商、外贸、设计、自媒体、求职、法务、本地商家？</li>
-        <li><strong>48 小时最小交付是什么？</strong> 一个 Chrome 插件、单页工具、工作流模板，还是先替 5 个客户手动跑通？</li>
-      </ol>
-    </div>
+    {footer_guide_html}
 
     {err_html}
 
@@ -956,12 +1157,12 @@ def main() -> int:
             "hf_papers": hf_papers,
         }
 
-    # 先渲染 Markdown（既用于纯文本邮件回退，也可喂给可选的 LLM 总结）
-    md_without_llm = render_markdown(date_str, dataset, "", errors)
-    llm_brief = "" if args.dry_run else maybe_generate_llm_brief(md_without_llm, errors)
+    # 先渲染原始 Markdown（既用于纯文本邮件回退，也直接喂给 AI 做三大赚钱问题拆解）
+    md_without_llm = render_markdown(date_str, dataset, None, errors)
+    analysis = build_mock_analysis() if args.dry_run else maybe_generate_llm_analysis(md_without_llm, errors)
 
-    final_md = render_markdown(date_str, dataset, llm_brief, errors)
-    final_html = render_html(date_str, dataset, llm_brief, errors)
+    final_md = render_markdown(date_str, dataset, analysis, errors)
+    final_html = render_html(date_str, dataset, analysis, errors)
 
     out_dir = Path(__file__).resolve().parent / "output"
     out_dir.mkdir(parents=True, exist_ok=True)
