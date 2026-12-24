@@ -484,9 +484,9 @@ def fetch_official_feeds(errors: list[str]) -> list[dict[str, Any]]:
 # ============================
 
 def normalize_api_key(raw: str) -> str:
-    """清理常见误粘贴：前后空格、引号，或类似 GEMINI_API_KEY=AIza... 的前缀"""
+    """清理常见误粘贴：前后空格、引号，或类似 GEMINI_API_KEY=AQ.A... 的前缀"""
     key = raw.strip().strip('"').strip("'").strip()
-    if "=" in key and not key.startswith(("AIza", "sk-", "gsk_")):
+    if "=" in key and not key.startswith(("AIza", "AQ.", "sk-", "gsk_")):
         maybe_val = key.split("=", 1)[1].strip().strip('"').strip("'")
         if maybe_val:
             key = maybe_val
@@ -496,7 +496,7 @@ def normalize_api_key(raw: str) -> str:
 def resolve_llm_config(api_key: str) -> tuple[str, str, list[str]]:
     """
     自动识别常见的免费/低成本大模型 Key，实现只需填 1 个 LLM_API_KEY 就能跑：
-    - Google AI Studio (Gemini 免费额度，Key 以 AIza 开头)
+    - Google AI Studio (Gemini 免费额度，兼容新版 AQ. 开头及旧版 AIza 开头)
     - OpenAI (Key 以 sk-proj- 开头)
     - OpenRouter (Key 以 sk-or- 开头)
     - Groq (免费超快，Key 以 gsk_ 开头)
@@ -510,12 +510,14 @@ def resolve_llm_config(api_key: str) -> tuple[str, str, list[str]]:
         models = [custom_model] if custom_model else ["deepseek-flash"]
         return "Custom", custom_base, models
 
-    if api_key.startswith("AIza"):
-        base = "https://generativelanguage.googleapis.com/v1beta/openai"
+    if api_key.startswith(("AQ.", "AIza")):
+        base = "https://generativelanguage.googleapis.com/v1beta"
         models = [custom_model] if custom_model else [
             "gemini-3.8-flash",
             "gemini-3.6-flash",
             "gemini-3.5-flash-lite",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash",
         ]
         return "Google Gemini", base, models
 
@@ -541,6 +543,66 @@ def resolve_llm_config(api_key: str) -> tuple[str, str, list[str]]:
     base = "https://api.deepseek.com"
     models = [custom_model] if custom_model else ["deepseek-flash", "deepseek-chat"]
     return "DeepSeek", base, models
+
+
+def discover_gemini_flash_models(api_key: str) -> list[str]:
+    """当预设模型名不可用时，动态查询该 Key 当前可用的 Gemini Flash 模型列表"""
+    url = "https://generativelanguage.googleapis.com/v1beta/models"
+    req = urllib.request.Request(
+        url,
+        headers={"x-goog-api-key": api_key, "User-Agent": USER_AGENT},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        found: list[str] = []
+        for m in data.get("models", []):
+            name = str(m.get("name") or "")
+            methods = m.get("supportedGenerationMethods") or []
+            if "generateContent" not in methods:
+                continue
+            short = name.removeprefix("models/")
+            if "flash" in short.lower() and "image" not in short.lower() and "audio" not in short.lower():
+                found.append(short)
+        # 优先排版本号靠后的稳定 Flash 模型
+        found.sort(reverse=True)
+        return found[:5]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def call_gemini_native(api_key: str, model: str, system_prompt: str, user_prompt: str) -> str:
+    """调用 Google Gemini 原生 REST API（完整支持新版 AQ. 密钥与原生 JSON 输出）"""
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    payload = json.dumps(
+        {
+            "systemInstruction": {"parts": [{"text": system_prompt}]},
+            "contents": [{"role": "user", "parts": [{"text": user_prompt}]}],
+            "generationConfig": {
+                "temperature": 0.4,
+                "responseMimeType": "application/json",
+            },
+        }
+    ).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=payload,
+        headers={
+            "x-goog-api-key": api_key,
+            "Content-Type": "application/json",
+            "User-Agent": USER_AGENT,
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        data = json.loads(resp.read().decode("utf-8", errors="replace"))
+    candidates = data.get("candidates") or []
+    parts = ((candidates[0].get("content") or {}).get("parts") or []) if candidates else []
+    text_chunks = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+    if not text_chunks:
+        raise ValueError(f"Gemini 返回空内容: {str(data)[:220]}")
+    return "\n".join(text_chunks).strip()
 
 
 def parse_llm_json(raw_text: str) -> dict[str, Any] | None:
@@ -622,42 +684,62 @@ def maybe_generate_llm_analysis(markdown_body: str, errors: list[str]) -> dict[s
     )
 
     last_error = ""
-    for model in candidate_models:
-        payload = json.dumps(
-            {
-                "model": model,
-                "messages": [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.4,
-            }
-        ).encode("utf-8")
+    tried_discovery = False
+    model_queue = list(candidate_models)
+    seen_models: set[str] = set()
 
-        req = urllib.request.Request(
-            endpoint,
-            data=payload,
-            headers={
-                "Authorization": f"Bearer {api_key}",
-                "Content-Type": "application/json",
-                "User-Agent": USER_AGENT,
-            },
-            method="POST",
-        )
+    while model_queue:
+        model = model_queue.pop(0)
+        if model in seen_models:
+            continue
+        seen_models.add(model)
+
         try:
-            with urllib.request.urlopen(req, timeout=60) as resp:
-                data = json.loads(resp.read().decode("utf-8", errors="replace"))
-            content = data["choices"][0]["message"]["content"].strip()
+            if provider == "Google Gemini":
+                content = call_gemini_native(api_key, model, system_prompt, user_prompt)
+            else:
+                payload = json.dumps(
+                    {
+                        "model": model,
+                        "messages": [
+                            {"role": "system", "content": system_prompt},
+                            {"role": "user", "content": user_prompt},
+                        ],
+                        "temperature": 0.4,
+                    }
+                ).encode("utf-8")
+
+                req = urllib.request.Request(
+                    endpoint,
+                    data=payload,
+                    headers={
+                        "Authorization": f"Bearer {api_key}",
+                        "Content-Type": "application/json",
+                        "User-Agent": USER_AGENT,
+                    },
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=60) as resp:
+                    data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                content = data["choices"][0]["message"]["content"].strip()
+
             parsed = parse_llm_json(content)
             if parsed:
-                print(f"✨ AI 三问商机拆解成功（模型: {model}，提炼 {len(parsed['opportunities'])} 条机会）")
+                print(f"✨ AI 三问商机拆解成功（{provider} / {model}，提炼 {len(parsed['opportunities'])} 条机会）")
                 return parsed
-            print(f"✨ AI 返回非结构化文本（模型: {model}），自动启用文本卡片渲染")
+            print(f"✨ AI 返回非结构化文本（{provider} / {model}），自动启用文本卡片渲染")
             return {"raw_text": content, "one_line_takeaway": "", "opportunities": []}
         except urllib.error.HTTPError as exc:
-            detail = exc.read().decode("utf-8", errors="replace")[:220]
+            detail = exc.read().decode("utf-8", errors="replace")[:260]
             last_error = f"模型 {model} 返回 HTTP {exc.code}: {detail}"
             print(f"⚠️ {last_error}")
+            # 若 Gemini 预设模型名返回 404，自动实时探测该账号当前可用的 Flash 模型
+            if provider == "Google Gemini" and exc.code == 404 and not tried_discovery:
+                tried_discovery = True
+                discovered = discover_gemini_flash_models(api_key)
+                if discovered:
+                    print(f"🔎 自动探测到当前可用 Gemini Flash 模型: {', '.join(discovered)}")
+                    model_queue = discovered + model_queue
         except Exception as exc:  # noqa: BLE001
             last_error = f"模型 {model} 调用失败: {exc}"
             print(f"⚠️ {last_error}")
