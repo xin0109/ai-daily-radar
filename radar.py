@@ -64,8 +64,8 @@ OFFICIAL_LOOKBACK_HOURS = 72
 RSS_FEEDS: list[dict[str, str]] = [
     {"name": "OpenAI News", "url": "https://openai.com/news/rss.xml", "tag": "官方"},
     {"name": "Google AI Blog", "url": "https://blog.google/technology/ai/rss/", "tag": "官方"},
-    {"name": "Google DeepMind", "url": "https://deepmind.google/blog/rss.xml", "tag": "官方"},
-    {"name": "Anthropic News", "url": "https://raw.githubusercontent.com/Olshansk/rss-feeds/refs/heads/main/feeds/anthropic-news.xml", "tag": "官方"},
+    {"name": "Anthropic News", "url": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_news.xml", "tag": "官方"},
+    {"name": "Anthropic Engineering", "url": "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_engineering.xml", "tag": "官方工程"},
     {"name": "Hugging Face Blog", "url": "https://huggingface.co/blog/feed.xml", "tag": "开源生态"},
     {"name": "GitHub Changelog", "url": "https://github.blog/changelog/feed/", "tag": "开发平台"},
     {"name": "Vercel Changelog", "url": "https://vercel.com/changelog/rss", "tag": "开发平台"},
@@ -188,10 +188,15 @@ def fetch_github_rising(errors: list[str]) -> list[dict[str, Any]]:
     if gh_token:
         headers["Authorization"] = f"Bearer {gh_token}"
 
+    # 注意：GitHub Search API 单条查询最多允许 5 个 OR 运算符，超出报 HTTP 422
     queries = [
         (
             "AI/Agent 黑马",
-            f"created:>{since} stars:>={GITHUB_AI_MIN_STARS} (ai OR llm OR agent OR mcp OR claude OR gemini OR openai OR comfyui OR coding)",
+            f"created:>{since} stars:>={GITHUB_AI_MIN_STARS} (ai OR llm OR agent OR mcp OR coding)",
+        ),
+        (
+            "热门大模型生态",
+            f"created:>{since} stars:>={GITHUB_AI_MIN_STARS} (claude OR gemini OR openai OR comfyui)",
         ),
         (
             "全站新黑马",
@@ -478,11 +483,24 @@ def fetch_official_feeds(errors: list[str]) -> list[dict[str, Any]]:
 # 4. AI 自动拆解“每日 3 个赚钱问题”
 # ============================
 
-def resolve_llm_config(api_key: str) -> tuple[str, list[str]]:
+def normalize_api_key(raw: str) -> str:
+    """清理常见误粘贴：前后空格、引号，或类似 GEMINI_API_KEY=AIza... 的前缀"""
+    key = raw.strip().strip('"').strip("'").strip()
+    if "=" in key and not key.startswith(("AIza", "sk-", "gsk_")):
+        maybe_val = key.split("=", 1)[1].strip().strip('"').strip("'")
+        if maybe_val:
+            key = maybe_val
+    return key
+
+
+def resolve_llm_config(api_key: str) -> tuple[str, str, list[str]]:
     """
     自动识别常见的免费/低成本大模型 Key，实现只需填 1 个 LLM_API_KEY 就能跑：
     - Google AI Studio (Gemini 免费额度，Key 以 AIza 开头)
-    - DeepSeek (国内直连超低价，Key 以 sk- 开头，北京时间 08:15 刚好处于半价闲时)
+    - OpenAI (Key 以 sk-proj- 开头)
+    - OpenRouter (Key 以 sk-or- 开头)
+    - Groq (免费超快，Key 以 gsk_ 开头)
+    - DeepSeek (国内直连超低价，北京时间 08:15 刚好处于半价闲时)
     - 也支持通过 LLM_BASE_URL + LLM_MODEL 手动指定任意 OpenAI 兼容接口
     """
     custom_base = os.getenv("LLM_BASE_URL", "").strip().rstrip("/")
@@ -490,7 +508,7 @@ def resolve_llm_config(api_key: str) -> tuple[str, list[str]]:
 
     if custom_base:
         models = [custom_model] if custom_model else ["deepseek-flash"]
-        return custom_base, models
+        return "Custom", custom_base, models
 
     if api_key.startswith("AIza"):
         base = "https://generativelanguage.googleapis.com/v1beta/openai"
@@ -499,12 +517,30 @@ def resolve_llm_config(api_key: str) -> tuple[str, list[str]]:
             "gemini-3.6-flash",
             "gemini-3.5-flash-lite",
         ]
-        return base, models
+        return "Google Gemini", base, models
 
-    # 默认走 DeepSeek（兼容大多数 sk- 开发者 Key）
+    if api_key.startswith("sk-or-"):
+        base = "https://openrouter.ai/api/v1"
+        models = [custom_model] if custom_model else [
+            "google/gemini-2.5-flash:free",
+            "deepseek/deepseek-chat",
+        ]
+        return "OpenRouter", base, models
+
+    if api_key.startswith(("sk-proj-", "sk-svcacct-")):
+        base = "https://api.openai.com/v1"
+        models = [custom_model] if custom_model else ["gpt-4.1-mini", "gpt-4o-mini"]
+        return "OpenAI", base, models
+
+    if api_key.startswith("gsk_"):
+        base = "https://api.groq.com/openai/v1"
+        models = [custom_model] if custom_model else ["llama-3.3-70b-versatile"]
+        return "Groq", base, models
+
+    # 默认走 DeepSeek（兼容 sk- 开发者 Key）
     base = "https://api.deepseek.com"
     models = [custom_model] if custom_model else ["deepseek-flash", "deepseek-chat"]
-    return base, models
+    return "DeepSeek", base, models
 
 
 def parse_llm_json(raw_text: str) -> dict[str, Any] | None:
@@ -553,11 +589,12 @@ def maybe_generate_llm_analysis(markdown_body: str, errors: list[str]) -> dict[s
       2. 哪个有钱的行业正痛苦地手动做它？
       3. 48 小时最小交付是什么？
     """
-    api_key = os.getenv("LLM_API_KEY", "").strip()
+    api_key = normalize_api_key(os.getenv("LLM_API_KEY", ""))
     if not api_key:
         return None
 
-    base_url, candidate_models = resolve_llm_config(api_key)
+    provider, base_url, candidate_models = resolve_llm_config(api_key)
+    print(f"🤖 已识别大模型渠道: {provider} ({base_url})，候选模型: {', '.join(candidate_models)}")
     endpoint = base_url if base_url.endswith("/chat/completions") else f"{base_url}/chat/completions"
 
     system_prompt = (
